@@ -9,9 +9,9 @@ import {
   detectAvatarMediaType,
   isMuseOriginUrl,
   type ExtractedAvatarPayload
-} from '../../src/main/isolation/accountAvatarService'
-import type { WebContentsLike } from '../../src/main/isolation/runtimeProvider'
-import { ElectronIsolatedRuntime } from '../../src/main/isolation/viewManager'
+} from '../../src/main/isolation/views/accountAvatarService'
+import type { WebContentsLike } from '../../src/main/isolation/views/runtimeProvider'
+import { ElectronIsolatedRuntime } from '../../src/main/isolation/views/accountRuntime'
 import { AppStore } from '../../src/main/store/appStore'
 
 // Minimal valid headers for magic-byte detection
@@ -28,7 +28,7 @@ const PNG_SAMPLE = Buffer.from([
 function createMockWebContents(opts: {
   id?: number
   url?: string
-  extractResult?: ExtractedAvatarPayload | (() => ExtractedAvatarPayload)
+  extractResult?: ExtractedAvatarPayload | (() => ExtractedAvatarPayload | null | undefined)
 }): WebContentsLike & { emit: (event: string, ...args: unknown[]) => void } {
   const listeners = new Map<string, Array<(...args: unknown[]) => void>>()
   let currentUrl = opts.url ?? 'https://muse.ai/'
@@ -273,8 +273,8 @@ describe('AccountAvatarService & local avatar protocol', () => {
     const onTeamViewLoaded = vi.fn()
     const onViewLoaded = vi.fn()
     const onViewNavigated = vi.fn()
-    let createdWc: (WebContentsLike & { emit: (event: string, ...args: unknown[]) => void }) | null =
-      null
+    let createdWc:
+      (WebContentsLike & { emit: (event: string, ...args: unknown[]) => void }) | null = null
 
     const runtime = new ElectronIsolatedRuntime({
       store,
@@ -318,8 +318,46 @@ describe('AccountAvatarService & local avatar protocol', () => {
     expect(onTeamViewLoaded).not.toHaveBeenCalled()
     expect(onViewLoaded).toHaveBeenCalledTimes(1)
     expect(onViewLoaded).toHaveBeenCalledWith(standalone.id, createdWc)
-    expect(onViewNavigated).toHaveBeenCalledWith(standalone.id, createdWc, 'https://muse.ai/chat/123')
+    expect(onViewNavigated).toHaveBeenCalledWith(
+      standalone.id,
+      createdWc,
+      'https://muse.ai/chat/123'
+    )
 
     await runtime.dispose()
+  })
+  it('ignores inherited object names reported as a MIME type', () => {
+    const unknownBytes = Buffer.from('not an image')
+    expect(detectAvatarMediaType(unknownBytes, 'image/png')?.ext).toBe('png')
+    for (const mime of ['constructor', '__proto__', 'toString']) {
+      expect(detectAvatarMediaType(unknownBytes, mime)).toBeNull()
+    }
+  })
+
+  it('tells a page without an avatar apart from a script that failed, and never rejects', async () => {
+    const account = await store.createAccount({ name: 'Muse-Reloading', strictProxyOnly: false })
+    const service = new AccountAvatarService({
+      userDataDir: tempDir,
+      store,
+      retryDelaysMs: [],
+      pollIntervalMs: 0
+    })
+    const sync = (extractResult: () => ExtractedAvatarPayload | null | undefined) =>
+      service.syncFromWebContents(account.id, createMockWebContents({ extractResult }))
+
+    // The mock turns a missing value into `not_configured`, so return it from the script directly.
+    const emptyPage = createMockWebContents({})
+    for (const value of [undefined, null]) {
+      emptyPage.executeJavaScript = async <T>() => value as T
+      await expect(service.syncFromWebContents(account.id, emptyPage)).resolves.toMatchObject({
+        found: false,
+        reason: 'avatar_not_found'
+      })
+    }
+    await expect(
+      sync(() => {
+        throw new Error('page is gone')
+      })
+    ).resolves.toMatchObject({ found: false, reason: 'execute_js_failed' })
   })
 })

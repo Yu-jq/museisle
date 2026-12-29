@@ -7,10 +7,12 @@
  *    `Account not found` error as a nonexistent UUID.
  * 3. Room isolation: `standalone` accounts cannot join rooms and are stripped immediately upon switch.
  * 4. Memory & Diary zero collection: neither Track A nor Track B may read or write `standalone` data.
- * 5. Zero script injection: `canInjectMuseBridge` returns `false` for `standalone` accounts so no
- *    preload bridge or DOM observer is ever attached to their WebContentsView.
+ * 5. No collaboration script attachment: `canInjectMuseBridge` returns `false` for `standalone`
+ *    accounts so neither `museTeamPreload` nor the `museSiteAdapter` DOM observer is attached
+ *    (CDP fingerprint emulation still runs for all accounts, and read-only avatar sync runs for Muse).
  */
 
+import { providerSupportsTeamMode } from '@shared/siteProviders'
 import type { MuseAccount, Room, TaskRecord } from '@shared/types'
 
 export const UNIFORM_NOT_FOUND_MESSAGE = 'Account not found'
@@ -27,23 +29,23 @@ export class AccountNotFoundError extends Error {
 }
 
 export function isTeamAccount(account: MuseAccount | undefined | null): account is MuseAccount {
-  return Boolean(account && account.visibility === 'team')
+  return Boolean(account && providerSupportsTeamMode(account) && account.visibility === 'team')
 }
 
 export function isStandaloneAccount(
   account: MuseAccount | undefined | null
 ): account is MuseAccount {
-  return Boolean(account && account.visibility === 'standalone')
+  return Boolean(account && !isTeamAccount(account))
 }
 
 /** Return only `team` accounts (used for Orchestrator, Rooms, Memory, and MCP). */
 export function filterTeamAccounts(accounts: readonly MuseAccount[]): MuseAccount[] {
-  return accounts.filter((account) => account.visibility === 'team')
+  return accounts.filter((account) => isTeamAccount(account))
 }
 
-/** Return only `standalone` accounts (for the local user's private sidebar section). */
+/** Return only `standalone` accounts (including standalone-only multi-platform isolated accounts). */
 export function filterStandaloneAccounts(accounts: readonly MuseAccount[]): MuseAccount[] {
-  return accounts.filter((account) => account.visibility === 'standalone')
+  return accounts.filter((account) => isStandaloneAccount(account))
 }
 
 /**
@@ -76,7 +78,7 @@ export function assertTeamAccountFromMap(
 
 /**
  * Gate for attaching `museTeamPreload.ts` / `MuseBridge` to a WebContentsView.
- * Strictly `false` for `standalone` accounts (zero script injection).
+ * Strictly `false` for `standalone` accounts (no collaboration preload or adapter script).
  */
 export function canInjectMuseBridge(account: MuseAccount | undefined | null): boolean {
   return isTeamAccount(account)

@@ -1,34 +1,49 @@
 /**
- * Pure proxy-pool bookkeeping with configurable per-proxy account cap (1..3),
- * `quarantined` state protection, and exit-IP collision checks.
+ * Pure proxy-pool bookkeeping with configurable per-proxy account cap (`0` = unlimited, or `1..3`),
+ * `quarantined` state protection, least-loaded slot selection, and async mutex helper.
+ *
+ * Responsibility: normalize slots, pick optimal pool nodes, plan pool assignments, manage quarantine
+ * Features: multi-proxy pools, auto-failover candidate ranking, quarantine protection
+ * Depends on: types (domain contracts)
  */
 
-import type { ExitIpCollisionCheck, ProxySlotStatus } from './types'
+import type { CnLeakStatus, ProxySlotStatus } from './types'
 
+export const UNLIMITED_ACCOUNTS_PER_PROXY = 0
 export const MIN_ACCOUNTS_PER_PROXY = 1
 export const MAX_ACCOUNTS_PER_PROXY = 3
-export const DEFAULT_MAX_ACCOUNTS_PER_PROXY = 3
+export const DEFAULT_MAX_ACCOUNTS_PER_PROXY = UNLIMITED_ACCOUNTS_PER_PROXY
+export const DEFAULT_PROXY_POOL_ID = 'pool_default'
+export const DEFAULT_PROXY_POOL_NAME = '默认代理池'
 
 export interface PoolSlotLike {
   id: string
+  poolId?: string
   status: ProxySlotStatus
   assignedAccountId?: string
   assignedAccountIds?: string[]
   lastExitIp?: string
+  lastLatencyMs?: number
+  lastCheckedAt?: number
+  /** Last connectivity failure; cleared by the next successful probe or launch. */
+  lastError?: string
+  lastCnLeakStatus?: CnLeakStatus
   quarantinedAt?: number
   quarantinedReason?: string
-}
-
-export interface ExitIpRecord {
-  accountId: string
-  accountName: string
-  exitIp?: string
-  proxySlotId?: string | null
+  createdAt?: number
 }
 
 export interface PoolAssignmentOptions {
-  /** Maximum accounts permitted per proxy slot (clamped 1..3). Defaults to 1 when omitted. */
+  /** Maximum accounts permitted per proxy slot (`0` = unlimited, or `1..3`). Defaults to `0` (unlimited) when omitted. */
   maxAccountsPerProxy?: number
+  /** Skip slots already known to be CN-leaked (`lastCnLeakStatus === 'cn_leaked'`) when assigning new accounts. */
+  excludeCnLeaked?: boolean
+  /** Account IDs exempt from `excludeCnLeaked` (still prefer clean slots first, but may use CN-leaked slots). */
+  cnLeakExemptAccountIds?: ReadonlySet<string>
+  /** Optional pool ID restriction: only newly assign slots belonging to this pool. */
+  poolId?: string
+  /** Accounts bound to a whole pool (`accountId -> poolId`): they only ever receive slots of that pool. */
+  accountPoolIds?: ReadonlyMap<string, string>
 }
 
 export interface PoolAssignmentPlan<T extends PoolSlotLike> {
@@ -37,14 +52,19 @@ export interface PoolAssignmentPlan<T extends PoolSlotLike> {
   unassignedAccountIds: string[]
 }
 
+export function normalizeSlotPoolId(poolId?: string | null): string {
+  const trimmed = poolId?.trim()
+  return trimmed || DEFAULT_PROXY_POOL_ID
+}
+
 export function clampMaxAccountsPerProxy(
   value: number | undefined,
   fallback: number = DEFAULT_MAX_ACCOUNTS_PER_PROXY
 ): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return Math.max(MIN_ACCOUNTS_PER_PROXY, Math.min(MAX_ACCOUNTS_PER_PROXY, Math.round(fallback)))
-  }
-  return Math.max(MIN_ACCOUNTS_PER_PROXY, Math.min(MAX_ACCOUNTS_PER_PROXY, Math.round(value)))
+  const effective = typeof value === 'number' && Number.isFinite(value) ? value : fallback
+  const rounded = Math.round(effective)
+  if (rounded <= 0) return UNLIMITED_ACCOUNTS_PER_PROXY
+  return Math.max(MIN_ACCOUNTS_PER_PROXY, Math.min(MAX_ACCOUNTS_PER_PROXY, rounded))
 }
 
 /**
@@ -85,40 +105,199 @@ function withSlotAssignedAccounts<T extends PoolSlotLike>(
     seen.add(id)
     unique.push(id)
   }
-  const status: ProxySlotStatus =
-    statusOverride ?? (unique.length > 0 ? 'assigned' : 'available')
+  const status: ProxySlotStatus = statusOverride ?? (unique.length > 0 ? 'assigned' : 'available')
   return {
     ...slot,
+    poolId: normalizeSlotPoolId(slot.poolId),
     status,
     assignedAccountId: unique[0],
     assignedAccountIds: unique
   }
 }
 
-/** Normalize a proxy slot on read so `assignedAccountIds` and `assignedAccountId` stay in sync. */
+/** Normalize a proxy slot on read so `poolId`, `assignedAccountIds`, and `assignedAccountId` stay in sync. */
 export function normalizePoolSlot<T extends PoolSlotLike>(slot: T): T {
+  const poolId = normalizeSlotPoolId(slot.poolId)
   if (slot.status === 'quarantined' || slot.status === 'error') {
     return {
       ...slot,
+      poolId,
       assignedAccountId: undefined,
       assignedAccountIds: []
     }
   }
   const ids = getSlotAssignedAccountIds(slot)
-  return withSlotAssignedAccounts(slot, ids)
+  return withSlotAssignedAccounts({ ...slot, poolId }, ids)
+}
+
+function cnLeakRank(status?: CnLeakStatus): number {
+  if (status === 'clean') return 0
+  if (status === 'cn_leaked') return 2
+  return 1
+}
+
+function positiveLatencyOrInfinity(ms: number | undefined): number {
+  return typeof ms === 'number' && ms > 0 ? ms : Number.POSITIVE_INFINITY
+}
+
+function compareCandidateSlots(a: PoolSlotLike, b: PoolSlotLike): number {
+  const leakedDiff =
+    Number(a.lastCnLeakStatus === 'cn_leaked') - Number(b.lastCnLeakStatus === 'cn_leaked')
+  if (leakedDiff !== 0) return leakedDiff
+
+  const failedDiff = Number(Boolean(a.lastError)) - Number(Boolean(b.lastError))
+  if (failedDiff !== 0) return failedDiff
+  if (a.lastError && b.lastError) {
+    const triedDiff = (a.lastCheckedAt ?? 0) - (b.lastCheckedAt ?? 0)
+    if (triedDiff !== 0) return triedDiff
+  }
+
+  const cnDiff = cnLeakRank(a.lastCnLeakStatus) - cnLeakRank(b.lastCnLeakStatus)
+  if (cnDiff !== 0) return cnDiff
+
+  const loadDiff = getSlotAssignedAccountIds(a).length - getSlotAssignedAccountIds(b).length
+  if (loadDiff !== 0) return loadDiff
+
+  // Compare before subtracting: two untested nodes would give `Infinity - Infinity = NaN`.
+  const latA = positiveLatencyOrInfinity(a.lastLatencyMs)
+  const latB = positiveLatencyOrInfinity(b.lastLatencyMs)
+  if (latA !== latB) return latA - latB
+
+  return (a.createdAt ?? 0) - (b.createdAt ?? 0)
 }
 
 /**
- * Assign non-quarantined, non-error proxy slots to accounts using least-loaded balancing,
- * allowing up to `maxAccountsPerProxy` (1..3) accounts per slot.
+ * Pick the best healthy candidate slot within a specific proxy pool (used for initial pool binding
+ * and optional auto-failover to the next non-CN-leaked node).
  *
- * Rules:
- * - `quarantined` and `error` slots are NEVER assigned to any account and are never auto-cleared.
- * - Existing valid assignments for live accounts in `accountIds` (or kept via `keep`) are preserved
- *   up to `maxAccountsPerProxy` per slot.
- * - Duplicate assignments for the same account across multiple slots are deduplicated (first wins).
- * - Unassigned accounts are balanced least-loaded-first (0-used slots first, then 1-used, etc.).
- * - If all healthy slots have reached `maxAccountsPerProxy`, remaining accounts stay unassigned.
+ * Priority: not `cn_leaked`, then nodes whose last connection did not fail, then verified `clean`
+ * over unchecked, then least loaded, then lowest known latency, then oldest created.
+ * Failed nodes stay eligible (they may have recovered) and rotate, least recently tried first.
+ */
+export function pickBestSlotInPool<T extends PoolSlotLike>(
+  slots: readonly T[],
+  poolId: string,
+  options?: {
+    excludeSlotIds?: ReadonlySet<string>
+    excludeCnLeaked?: boolean
+    maxAccountsPerProxy?: number
+    forAccountId?: string
+  }
+): T | undefined {
+  const targetPoolId = normalizeSlotPoolId(poolId)
+  const limit = clampMaxAccountsPerProxy(
+    options?.maxAccountsPerProxy,
+    DEFAULT_MAX_ACCOUNTS_PER_PROXY
+  )
+  const isUnlimited = limit === UNLIMITED_ACCOUNTS_PER_PROXY
+  const excludeCnLeaked = options?.excludeCnLeaked !== false
+  const excludeIds = options?.excludeSlotIds
+
+  const candidates = slots.filter((slot) => {
+    if (normalizeSlotPoolId(slot.poolId) !== targetPoolId) return false
+    if (slot.status === 'quarantined' || slot.status === 'error') return false
+    if (excludeIds?.has(slot.id)) return false
+    if (excludeCnLeaked && slot.lastCnLeakStatus === 'cn_leaked') return false
+    if (!isUnlimited) {
+      const ids = getSlotAssignedAccountIds(slot)
+      const alreadyBound = Boolean(options?.forAccountId && ids.includes(options.forAccountId))
+      if (!alreadyBound && ids.length >= limit) return false
+    }
+    return true
+  })
+
+  if (candidates.length === 0) return undefined
+  candidates.sort(compareCandidateSlots)
+  return candidates[0]
+}
+
+function isSlotBetterThanBest(
+  candidate: { failed: boolean; load: number; rank: number },
+  best: { failed: boolean; load: number; rank: number } | undefined
+): boolean {
+  if (!best) return true
+  if (candidate.failed !== best.failed) return !candidate.failed
+  return candidate.load < best.load || (candidate.load === best.load && candidate.rank < best.rank)
+}
+
+function pickLeastLoadedEligibleSlot<T extends PoolSlotLike>(params: {
+  eligibleSlots: readonly T[]
+  requiredPoolId: string | undefined
+  skipCnLeaked: boolean
+  isUnlimited: boolean
+  limit: number
+}): T | undefined {
+  const { eligibleSlots, requiredPoolId, skipCnLeaked, isUnlimited, limit } = params
+  let best: { slot: T; failed: boolean; load: number; rank: number } | undefined
+
+  for (const slot of eligibleSlots) {
+    if (requiredPoolId && normalizeSlotPoolId(slot.poolId) !== requiredPoolId) continue
+    if (skipCnLeaked && slot.lastCnLeakStatus === 'cn_leaked') continue
+    const load = slot.assignedAccountIds?.length ?? 0
+    if (!isUnlimited && load >= limit) continue
+
+    const candidate = {
+      failed: Boolean(slot.lastError),
+      load,
+      rank: cnLeakRank(slot.lastCnLeakStatus)
+    }
+    if (isSlotBetterThanBest(candidate, best)) {
+      best = { slot, ...candidate }
+      if (!best.failed && best.load === 0 && best.rank === 0) break
+    }
+  }
+  return best?.slot
+}
+
+function normalizeExistingAssignments<T extends PoolSlotLike>(params: {
+  pool: readonly T[]
+  listed: ReadonlySet<string>
+  keep: (accountId: string) => boolean
+  isUnlimited: boolean
+  limit: number
+}): { next: T[]; held: Map<string, T> } {
+  const { pool, listed, keep, isUnlimited, limit } = params
+  const held = new Map<string, T>()
+
+  const next = pool.map((slot): T => {
+    const normPoolId = normalizeSlotPoolId(slot.poolId)
+    if (slot.status === 'quarantined' || slot.status === 'error') {
+      return { ...slot, poolId: normPoolId, assignedAccountId: undefined, assignedAccountIds: [] }
+    }
+
+    const keptIds: string[] = []
+    for (const accountId of getSlotAssignedAccountIds(slot)) {
+      if (!isUnlimited && keptIds.length >= limit) break
+      if (held.has(accountId)) continue
+      if (!listed.has(accountId) && !keep(accountId)) continue
+      keptIds.push(accountId)
+    }
+
+    const copy = withSlotAssignedAccounts({ ...slot, poolId: normPoolId }, keptIds)
+    for (const accountId of keptIds) {
+      held.set(accountId, copy)
+    }
+    return copy
+  })
+
+  return { next, held }
+}
+
+function bindAccountOnSlot<T extends PoolSlotLike>(
+  candidate: T,
+  accountId: string,
+  held: Map<string, T>
+): void {
+  const nextIds = [...(candidate.assignedAccountIds ?? []), accountId]
+  candidate.assignedAccountIds = nextIds
+  candidate.assignedAccountId = nextIds[0]
+  candidate.status = 'assigned'
+  held.set(accountId, candidate)
+}
+
+/**
+ * Assign non-quarantined, non-error proxy slots to accounts using least-loaded balancing.
+ * Supports unlimited sharing (`maxAccountsPerProxy === 0`, default) or explicit cap (`1..3`).
  */
 export function planPoolAssignment<T extends PoolSlotLike>(
   pool: readonly T[],
@@ -126,49 +305,24 @@ export function planPoolAssignment<T extends PoolSlotLike>(
   keep: (accountId: string) => boolean = () => false,
   options?: PoolAssignmentOptions
 ): PoolAssignmentPlan<T> {
-  const limit = clampMaxAccountsPerProxy(options?.maxAccountsPerProxy, 1)
+  const limit = clampMaxAccountsPerProxy(
+    options?.maxAccountsPerProxy,
+    DEFAULT_MAX_ACCOUNTS_PER_PROXY
+  )
+  const isUnlimited = limit === UNLIMITED_ACCOUNTS_PER_PROXY
+  const excludeCnLeaked = Boolean(options?.excludeCnLeaked)
+  const targetPoolId = options?.poolId ? normalizeSlotPoolId(options.poolId) : undefined
+  const accountPoolIds = options?.accountPoolIds
+  const exemptIds = options?.cnLeakExemptAccountIds
   const listed = new Set(accountIds)
-  const held = new Map<string, T>()
-
-  const next = pool.map((slot): T => {
-    // Quarantined and error slots remain untouched and detached from active assignments.
-    if (slot.status === 'quarantined' || slot.status === 'error') {
-      return { ...slot, assignedAccountId: undefined, assignedAccountIds: [] }
-    }
-
-    const existingIds = getSlotAssignedAccountIds(slot)
-    const keptIds: string[] = []
-    for (const accountId of existingIds) {
-      if (keptIds.length >= limit) break
-      if (held.has(accountId)) continue
-      if (!listed.has(accountId) && !keep(accountId)) continue
-      keptIds.push(accountId)
-    }
-
-    const copy = withSlotAssignedAccounts(slot, keptIds)
-    for (const accountId of keptIds) {
-      held.set(accountId, copy)
-    }
-    return copy
-  })
+  const { next, held } = normalizeExistingAssignments({ pool, listed, keep, isUnlimited, limit })
 
   const eligibleSlots = next.filter(
-    (slot) => slot.status !== 'quarantined' && slot.status !== 'error'
+    (slot) =>
+      slot.status !== 'quarantined' &&
+      slot.status !== 'error' &&
+      (!targetPoolId || normalizeSlotPoolId(slot.poolId) === targetPoolId)
   )
-
-  const pickLeastLoadedSlot = (): T | undefined => {
-    let best: T | undefined
-    let bestLoad = limit
-    for (const slot of eligibleSlots) {
-      const load = slot.assignedAccountIds?.length ?? 0
-      if (load < bestLoad) {
-        best = slot
-        bestLoad = load
-        if (bestLoad === 0) break
-      }
-    }
-    return best
-  }
 
   const assigned: Array<{ accountId: string; slot: T }> = []
   const unassignedAccountIds: string[] = []
@@ -179,16 +333,19 @@ export function planPoolAssignment<T extends PoolSlotLike>(
       assigned.push({ accountId, slot: existing })
       continue
     }
-    const candidate = pickLeastLoadedSlot()
+    const boundPoolId = accountPoolIds?.get(accountId)
+    const candidate = pickLeastLoadedEligibleSlot({
+      eligibleSlots,
+      requiredPoolId: boundPoolId ? normalizeSlotPoolId(boundPoolId) : undefined,
+      skipCnLeaked: excludeCnLeaked && !exemptIds?.has(accountId),
+      isUnlimited,
+      limit
+    })
     if (!candidate) {
       unassignedAccountIds.push(accountId)
       continue
     }
-    const nextIds = [...(candidate.assignedAccountIds ?? []), accountId]
-    candidate.assignedAccountIds = nextIds
-    candidate.assignedAccountId = nextIds[0]
-    candidate.status = 'assigned'
-    held.set(accountId, candidate)
+    bindAccountOnSlot(candidate, accountId, held)
     assigned.push({ accountId, slot: candidate })
   }
 
@@ -196,8 +353,9 @@ export function planPoolAssignment<T extends PoolSlotLike>(
 }
 
 /**
- * Bind a specific slot to a specific account, enforcing the per-slot account limit (1..3).
- * Throws if the slot is missing, quarantined, in error state, or already at capacity.
+ * Bind a specific slot to a specific account.
+ * When `maxAccountsPerProxy` is `0` (default), allows any number of accounts on the same healthy slot.
+ * Throws if the slot is missing, quarantined, in error state, or exceeds an explicitly configured positive cap.
  */
 export function assignSpecificPoolSlot<T extends PoolSlotLike>(
   pool: readonly T[],
@@ -205,7 +363,10 @@ export function assignSpecificPoolSlot<T extends PoolSlotLike>(
   accountId: string,
   options?: PoolAssignmentOptions
 ): { pool: T[]; slot: T } {
-  const limit = clampMaxAccountsPerProxy(options?.maxAccountsPerProxy, 1)
+  const limit = clampMaxAccountsPerProxy(
+    options?.maxAccountsPerProxy,
+    DEFAULT_MAX_ACCOUNTS_PER_PROXY
+  )
   const target = pool.find((s) => s.id === slotId)
   if (!target) {
     throw new Error(`Proxy slot not found: ${slotId}`)
@@ -219,7 +380,7 @@ export function assignSpecificPoolSlot<T extends PoolSlotLike>(
 
   const targetIds = getSlotAssignedAccountIds(target)
   const alreadyBoundHere = targetIds.includes(accountId)
-  if (!alreadyBoundHere && targetIds.length >= limit) {
+  if (limit > 0 && !alreadyBoundHere && targetIds.length >= limit) {
     if (limit === 1) {
       throw new Error(
         `Proxy slot ${slotId} is already exclusively locked to account ${targetIds[0]}`
@@ -238,7 +399,6 @@ export function assignSpecificPoolSlot<T extends PoolSlotLike>(
       return boundSlot
     }
 
-    // Release this account from any previous slot without disturbing sibling accounts on that slot.
     const prevIds = getSlotAssignedAccountIds(slot)
     if (prevIds.includes(accountId)) {
       const remaining = prevIds.filter((id) => id !== accountId)
@@ -316,89 +476,6 @@ export function unquarantinePoolSlot<T extends PoolSlotLike>(
     return restoredSlot
   })
   return { pool: next, restoredSlot }
-}
-
-/**
- * Verify that an account's probed exit IP:
- * 1. Is non-empty (`probe_failed` otherwise).
- * 2. Never matches the host's direct exit IP (`matches_direct_ip`).
- * 3. Never collides with an account bound to a DIFFERENT proxy slot (`collides_with_account`).
- * 4. If sharing the SAME proxy slot, stays within `maxAccountsPerProxy` (1..3).
- */
-export function detectExitIpCollision(params: {
-  accountId: string
-  proxySlotId?: string | null
-  exitIp: string | undefined
-  directExitIp?: string
-  otherAccounts: readonly ExitIpRecord[]
-  maxAccountsPerProxy?: number
-}): ExitIpCollisionCheck {
-  const normalizedExit = params.exitIp?.trim().toLowerCase()
-  if (!normalizedExit) {
-    return {
-      ok: false,
-      reason: 'probe_failed',
-      message: 'Exit IP probe returned no IP address'
-    }
-  }
-
-  const normalizedDirect = params.directExitIp?.trim().toLowerCase()
-  if (normalizedDirect && normalizedExit === normalizedDirect) {
-    return {
-      ok: false,
-      exitIp: params.exitIp,
-      directExitIp: params.directExitIp,
-      reason: 'matches_direct_ip',
-      message: `Proxy exit IP (${params.exitIp}) matches the host direct IP; blocking launch to prevent leak`
-    }
-  }
-
-  const limit = clampMaxAccountsPerProxy(params.maxAccountsPerProxy, 1)
-  const sameSlotPeers: ExitIpRecord[] = []
-
-  for (const other of params.otherAccounts) {
-    if (other.accountId === params.accountId) continue
-    const otherIp = other.exitIp?.trim().toLowerCase()
-    if (!otherIp || otherIp !== normalizedExit) continue
-
-    const isIntentionalSameSlot =
-      Boolean(params.proxySlotId) &&
-      Boolean(other.proxySlotId) &&
-      params.proxySlotId === other.proxySlotId
-
-    if (!isIntentionalSameSlot) {
-      return {
-        ok: false,
-        exitIp: params.exitIp,
-        directExitIp: params.directExitIp,
-        collidingAccountId: other.accountId,
-        collidingAccountName: other.accountName,
-        reason: 'collides_with_account',
-        message: `Exit IP (${params.exitIp}) collides with account "${other.accountName}" (${other.accountId}) on a different proxy slot`
-      }
-    }
-
-    sameSlotPeers.push(other)
-  }
-
-  if (sameSlotPeers.length + 1 > limit) {
-    const firstPeer = sameSlotPeers[0]!
-    return {
-      ok: false,
-      exitIp: params.exitIp,
-      directExitIp: params.directExitIp,
-      collidingAccountId: firstPeer.accountId,
-      collidingAccountName: firstPeer.accountName,
-      reason: 'collides_with_account',
-      message: `Shared proxy exit IP (${params.exitIp}) exceeds max ${limit} accounts per proxy (already used by ${sameSlotPeers.length} peer account(s))`
-    }
-  }
-
-  return {
-    ok: true,
-    exitIp: params.exitIp,
-    directExitIp: params.directExitIp
-  }
 }
 
 /** Serialize async read-modify-write sections (e.g. JSON stores on disk). */

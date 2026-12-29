@@ -5,7 +5,11 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { OrchestratorConfig, TaskRecord } from '@shared/types'
 import { MemoryStore } from '../../src/main/memory/memoryStore'
-import type { MuseDispatcherPort, MuseDispatchInput, MuseLiveStateView } from '../../src/main/orchestrator/dispatcherPort'
+import type {
+  MuseDispatcherPort,
+  MuseDispatchInput,
+  MuseLiveStateView
+} from '../../src/main/orchestrator/dispatcherPort'
 import {
   normalizeChatCompletionsUrl,
   OpenAiCompatClient
@@ -14,6 +18,7 @@ import {
   ORCHESTRATOR_TOOLS,
   OrchestratorEngine
 } from '../../src/main/orchestrator/orchestratorEngine'
+import { executeOrchestratorTool } from '../../src/main/orchestrator/orchestratorTools'
 import type { SafeStorageLike } from '../../src/main/security/safeStorageGuard'
 import { AppStore } from '../../src/main/store/appStore'
 import { SecretStore } from '../../src/main/store/secretStore'
@@ -368,7 +373,9 @@ describe('OpenAiCompatClient & OrchestratorEngine', () => {
       name?: string
       content: string
     }>
-    const listToolMsg = secondMessages.find((m) => m.role === 'tool' && m.name === 'list_team_muses')
+    const listToolMsg = secondMessages.find(
+      (m) => m.role === 'tool' && m.name === 'list_team_muses'
+    )
     expect(listToolMsg?.content).toContain(teamMuse.id)
     expect(listToolMsg?.content).not.toContain(standaloneMuse.id)
 
@@ -456,5 +463,27 @@ describe('OpenAiCompatClient & OrchestratorEngine', () => {
     expect(sawToolsParam).toBe(false)
     expect(res.iterations).toBe(2)
     expect(res.message.content).toBe('Fallback mode completed.')
+  })
+  it('answers inherited object names as unknown tools without returning the tool context', async () => {
+    const appStore = new AppStore(tempDir)
+    const hidden = await appStore.createAccount({
+      name: 'Personal Secret',
+      visibility: 'standalone'
+    })
+    for (const toolName of ['constructor', '__proto__', 'toString', 'hasOwnProperty']) {
+      const result = await executeOrchestratorTool({
+        appStore,
+        memoryStore: new MemoryStore(tempDir),
+        dispatcher: new MockDispatcher(),
+        toolName,
+        toolArgs: {},
+        visibleAccounts: [],
+        source: 'orchestrator',
+        dispatchedTaskIds: [],
+        recordedTaskIds: new Set()
+      })
+      expect(result).toBe(JSON.stringify({ ok: false, error: `Unknown tool: ${toolName}` }))
+      expect(result).not.toContain(hidden.id)
+    }
   })
 })
