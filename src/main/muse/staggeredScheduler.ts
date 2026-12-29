@@ -20,8 +20,8 @@ import type {
   TaskSource,
   TaskStatus
 } from '@shared/types'
-import type { AccountRuntimeProvider } from '../isolation/runtimeProvider'
-import { assertTeamAccount, filterTeamTasks } from '../security/visibilityGuard'
+import type { AccountRuntimeProvider } from '../isolation/views/runtimeProvider'
+import { assertTeamAccount, filterTeamTasks, isTeamAccount } from '../security/visibilityGuard'
 import type { AppStore } from '../store/appStore'
 import type { MuseBridge } from './museBridge'
 import type { MuseReplyResult } from './museSiteAdapter'
@@ -59,11 +59,7 @@ export interface MuseTaskDispatcher {
 }
 
 export interface TaskExecutorLike {
-  sendPromptAndWait(
-    accountId: string,
-    prompt: string,
-    timeoutMs?: number
-  ): Promise<MuseReplyResult>
+  sendPromptAndWait(accountId: string, prompt: string, timeoutMs?: number): Promise<MuseReplyResult>
 }
 
 export interface StaggeredTaskSchedulerOptions {
@@ -127,7 +123,10 @@ export class StaggeredTaskScheduler implements MuseTaskDispatcher {
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>
   private readonly nowFn: () => number
   private readonly onTaskUpdated?: (task: TaskRecord) => void
-  private readonly onTaskCompleted?: (task: TaskRecord, account: MuseAccount) => void | Promise<void>
+  private readonly onTaskCompleted?: (
+    task: TaskRecord,
+    account: MuseAccount
+  ) => void | Promise<void>
 
   private readonly accountQueues = new Map<string, QueuedEntry[]>()
   private readonly activeAccounts = new Set<string>()
@@ -264,7 +263,7 @@ export class StaggeredTaskScheduler implements MuseTaskDispatcher {
     const accounts = this.store.listAccounts()
     const result: Record<string, MuseLiveStateView> = {}
     for (const account of accounts) {
-      if (account.visibility !== 'team') continue
+      if (!isTeamAccount(account)) continue
       const queuedCount = this.accountQueues.get(account.id)?.length ?? 0
       if (this.runtime) {
         const snap = this.runtime.getAccountRuntimeSnapshot(account.id)
@@ -378,6 +377,72 @@ export class StaggeredTaskScheduler implements MuseTaskDispatcher {
     }
   }
 
+  private async waitForStaggerWindow(accountId: string, entry: QueuedEntry): Promise<boolean> {
+    const staggerDelayMs = this.reserveCrossAccountStaggerDelay(accountId)
+    if (staggerDelayMs <= 0) return !entry.abortController.signal.aborted
+
+    entry.task = { ...entry.task, staggerDelayMs, updatedAt: this.nowFn() }
+    await this.store.upsertTask(entry.task)
+    this.onTaskUpdated?.({ ...entry.task })
+
+    try {
+      await this.sleepFn(staggerDelayMs, entry.abortController.signal)
+    } catch {
+      // Cancelled while waiting in stagger window.
+      return false
+    }
+    return !entry.abortController.signal.aborted
+  }
+
+  private async finalizePromptReply(
+    accountId: string,
+    account: MuseAccount,
+    entry: QueuedEntry,
+    result: Awaited<ReturnType<MuseBridge['sendPromptAndWait']>>
+  ): Promise<void> {
+    const completedAt = this.nowFn()
+    if (result.liveState === 'waiting_approval') {
+      entry.task = {
+        ...entry.task,
+        status: 'waiting_approval',
+        resultText: result.replyText || undefined,
+        updatedAt: completedAt
+      }
+      await this.store.upsertTask(entry.task)
+      this.onTaskUpdated?.({ ...entry.task })
+      this.runtime?.updateLiveState(accountId, {
+        liveState: 'waiting_approval',
+        activeTaskId: undefined,
+        queuedCount: this.accountQueues.get(accountId)?.length ?? 0
+      })
+      this.entriesById.delete(entry.task.id)
+      this.notifyTaskFinalized(entry.task)
+      return
+    }
+
+    if (!result.ok) {
+      await this.failEntry(entry, result.error ?? 'Muse did not produce a valid reply')
+      return
+    }
+
+    entry.task = {
+      ...entry.task,
+      status: 'completed',
+      resultText: result.replyText,
+      completedAt,
+      updatedAt: completedAt
+    }
+    await this.store.upsertTask(entry.task)
+    this.entriesById.delete(entry.task.id)
+    this.runtime?.updateLiveState(accountId, {
+      liveState: 'idle',
+      activeTaskId: undefined,
+      queuedCount: this.accountQueues.get(accountId)?.length ?? 0
+    })
+    this.notifyTaskFinalized(entry.task)
+    await this.onTaskCompleted?.({ ...entry.task }, account)
+  }
+
   private async executeEntry(accountId: string, entry: QueuedEntry): Promise<void> {
     // Re-verify account is still a healthy `team` account before execution.
     let account: MuseAccount
@@ -388,36 +453,10 @@ export class StaggeredTaskScheduler implements MuseTaskDispatcher {
       return
     }
 
-    // Reserve cross-account anti-correlation stagger slot.
-    const staggerDelayMs = this.reserveCrossAccountStaggerDelay(accountId)
-    if (staggerDelayMs > 0) {
-      entry.task = {
-        ...entry.task,
-        staggerDelayMs,
-        updatedAt: this.nowFn()
-      }
-      await this.store.upsertTask(entry.task)
-      this.onTaskUpdated?.({ ...entry.task })
-
-      try {
-        await this.sleepFn(staggerDelayMs, entry.abortController.signal)
-      } catch {
-        // Cancelled while waiting in stagger window.
-        return
-      }
-    }
-
-    if (entry.abortController.signal.aborted) {
-      return
-    }
+    if (!(await this.waitForStaggerWindow(accountId, entry))) return
 
     const startedAt = this.nowFn()
-    entry.task = {
-      ...entry.task,
-      status: 'running',
-      startedAt,
-      updatedAt: startedAt
-    }
+    entry.task = { ...entry.task, status: 'running', startedAt, updatedAt: startedAt }
     await this.store.upsertTask(entry.task)
     this.onTaskUpdated?.({ ...entry.task })
     this.runtime?.updateLiveState(accountId, {
@@ -427,53 +466,13 @@ export class StaggeredTaskScheduler implements MuseTaskDispatcher {
     })
 
     try {
-      const result = await this.bridge.sendPromptAndWait(accountId, entry.task.prompt, entry.timeoutMs)
-
-      if (entry.abortController.signal.aborted) {
-        return
-      }
-
-      const completedAt = this.nowFn()
-      if (result.liveState === 'waiting_approval') {
-        entry.task = {
-          ...entry.task,
-          status: 'waiting_approval',
-          resultText: result.replyText || undefined,
-          updatedAt: completedAt
-        }
-        await this.store.upsertTask(entry.task)
-        this.onTaskUpdated?.({ ...entry.task })
-        this.runtime?.updateLiveState(accountId, {
-          liveState: 'waiting_approval',
-          activeTaskId: undefined,
-          queuedCount: this.accountQueues.get(accountId)?.length ?? 0
-        })
-        this.entriesById.delete(entry.task.id)
-        this.notifyTaskFinalized(entry.task)
-        return
-      }
-
-      if (!result.ok) {
-        await this.failEntry(entry, result.error ?? 'Muse did not produce a valid reply')
-        return
-      }
-
-      entry.task = {
-        ...entry.task,
-        status: 'completed',
-        resultText: result.replyText,
-        completedAt,
-        updatedAt: completedAt
-      }
-      await this.store.upsertTask(entry.task)
-      this.entriesById.delete(entry.task.id)
-      this.runtime?.updateLiveState(accountId, {
-        liveState: 'idle',
-        activeTaskId: undefined,
-        queuedCount: this.accountQueues.get(accountId)?.length ?? 0
-      })
-      this.notifyTaskFinalized(entry.task)
-      await this.onTaskCompleted?.({ ...entry.task }, account)
+      const result = await this.bridge.sendPromptAndWait(
+        accountId,
+        entry.task.prompt,
+        entry.timeoutMs
+      )
+      if (entry.abortController.signal.aborted) return
+      await this.finalizePromptReply(accountId, account, entry, result)
     } catch (err) {
       if (entry.abortController.signal.aborted) return
       await this.failEntry(entry, err instanceof Error ? err.message : String(err))

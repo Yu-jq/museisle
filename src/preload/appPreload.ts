@@ -1,3 +1,11 @@
+/**
+ * Typed Electron preload bridge exposing window.museisle IPC methods to the renderer.
+ *
+ * Responsibility: wrap ipcRenderer invoke/send/on calls behind the MuseIsleApi contract without leaking raw ipcRenderer
+ * Features: renderer-to-main IPC bridge
+ * Depends on: electron, shared/ipc, shared/types
+ */
+
 import { contextBridge, ipcRenderer } from 'electron'
 import {
   IPC_CHANNELS,
@@ -32,31 +40,50 @@ const api: MuseIsleApi = {
   accounts: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.accounts.list),
     create: (input) => ipcRenderer.invoke(IPC_CHANNELS.accounts.create, input),
-    update: (accountId, patch) => ipcRenderer.invoke(IPC_CHANNELS.accounts.update, accountId, patch),
+    update: (accountId, patch) =>
+      ipcRenderer.invoke(IPC_CHANNELS.accounts.update, accountId, patch),
     delete: (accountId, opts) => ipcRenderer.invoke(IPC_CHANNELS.accounts.delete, accountId, opts),
     quarantine: (accountId, reason) =>
       ipcRenderer.invoke(IPC_CHANNELS.accounts.quarantine, accountId, reason),
     restore: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.restore, accountId),
     networkAudit: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.networkAudit, accountId),
-    checkCollision: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.checkCollision, accountId),
+    checkCollision: (accountId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.accounts.checkCollision, accountId),
     syncAvatar: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.syncAvatar, accountId),
     clearAvatar: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.accounts.clearAvatar, accountId)
   },
   proxies: {
     list: () => ipcRenderer.invoke(IPC_CHANNELS.proxies.list),
-    import: (rawText, defaultScheme) =>
-      ipcRenderer.invoke(IPC_CHANNELS.proxies.import, rawText, defaultScheme),
+    listPools: () => ipcRenderer.invoke(IPC_CHANNELS.proxies.listPools),
+    createPool: (input) => ipcRenderer.invoke(IPC_CHANNELS.proxies.createPool, input),
+    updatePool: (poolId, patch) =>
+      ipcRenderer.invoke(IPC_CHANNELS.proxies.updatePool, poolId, patch),
+    deletePool: (poolId, opts) => ipcRenderer.invoke(IPC_CHANNELS.proxies.deletePool, poolId, opts),
+    syncPool: (poolId, opts) => ipcRenderer.invoke(IPC_CHANNELS.proxies.syncPool, poolId, opts),
+    moveSlotsToPool: (slotIds, targetPoolId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.proxies.moveSlotsToPool, slotIds, targetPoolId),
+    import: (rawText, defaultScheme, poolId, newPoolName) =>
+      ipcRenderer.invoke(IPC_CHANNELS.proxies.import, rawText, defaultScheme, poolId, newPoolName),
     add: (input) => ipcRenderer.invoke(IPC_CHANNELS.proxies.add, input),
     remove: (slotId) => ipcRenderer.invoke(IPC_CHANNELS.proxies.remove, slotId),
     quarantine: (slotId, reason) =>
       ipcRenderer.invoke(IPC_CHANNELS.proxies.quarantine, slotId, reason),
     unquarantine: (slotId) => ipcRenderer.invoke(IPC_CHANNELS.proxies.unquarantine, slotId),
-    assign: (accountId, slotId) => ipcRenderer.invoke(IPC_CHANNELS.proxies.assign, accountId, slotId),
+    assign: (accountId, slotId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.proxies.assign, accountId, slotId),
     release: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.proxies.release, accountId),
-    autoAssign: () => ipcRenderer.invoke(IPC_CHANNELS.proxies.autoAssign),
+    autoAssign: (poolId) => ipcRenderer.invoke(IPC_CHANNELS.proxies.autoAssign, poolId),
     probe: (slotId) => ipcRenderer.invoke(IPC_CHANNELS.proxies.probe, slotId),
     probeAll: (slotIds) => ipcRenderer.invoke(IPC_CHANNELS.proxies.probeAll, slotIds),
-    detectSystem: () => ipcRenderer.invoke(IPC_CHANNELS.proxies.detectSystem)
+    detectSystem: () => ipcRenderer.invoke(IPC_CHANNELS.proxies.detectSystem),
+    getCoreStatus: () => ipcRenderer.invoke(IPC_CHANNELS.proxies.getCoreStatus),
+    ensureCore: (opts) => ipcRenderer.invoke(IPC_CHANNELS.proxies.ensureCore, opts),
+    pickSubscriptionFile: () => ipcRenderer.invoke(IPC_CHANNELS.proxies.pickSubscriptionFile),
+    previewSubscription: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.proxies.previewSubscription, input),
+    checkSubscription: (input) => ipcRenderer.invoke(IPC_CHANNELS.proxies.checkSubscription, input),
+    importSubscription: (input) =>
+      ipcRenderer.invoke(IPC_CHANNELS.proxies.importSubscription, input)
   },
   views: {
     activate: (accountId, bounds, slot) =>
@@ -80,7 +107,8 @@ const api: MuseIsleApi = {
     sendMessage: (sessionId, prompt) =>
       ipcRenderer.invoke(IPC_CHANNELS.orchestrator.sendMessage, sessionId, prompt),
     getHistory: (sessionId) => ipcRenderer.invoke(IPC_CHANNELS.orchestrator.getHistory, sessionId),
-    clearHistory: (sessionId) => ipcRenderer.invoke(IPC_CHANNELS.orchestrator.clearHistory, sessionId),
+    clearHistory: (sessionId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.orchestrator.clearHistory, sessionId),
     cancelRun: (sessionId) => ipcRenderer.invoke(IPC_CHANNELS.orchestrator.cancelRun, sessionId),
     listTasks: (filter) => ipcRenderer.invoke(IPC_CHANNELS.orchestrator.listTasks, filter),
     cancelTask: (taskId) => ipcRenderer.invoke(IPC_CHANNELS.orchestrator.cancelTask, taskId)
@@ -98,8 +126,10 @@ const api: MuseIsleApi = {
     getSettings: () => ipcRenderer.invoke(IPC_CHANNELS.memory.getSettings),
     updateSettings: (patch) => ipcRenderer.invoke(IPC_CHANNELS.memory.updateSettings, patch),
     readCoreMemory: () => ipcRenderer.invoke(IPC_CHANNELS.memory.readCoreMemory),
-    writeCoreMemory: (markdown) => ipcRenderer.invoke(IPC_CHANNELS.memory.writeCoreMemory, markdown),
-    readMuseArchive: (accountId) => ipcRenderer.invoke(IPC_CHANNELS.memory.readMuseArchive, accountId),
+    writeCoreMemory: (markdown) =>
+      ipcRenderer.invoke(IPC_CHANNELS.memory.writeCoreMemory, markdown),
+    readMuseArchive: (accountId) =>
+      ipcRenderer.invoke(IPC_CHANNELS.memory.readMuseArchive, accountId),
     listDiaries: () => ipcRenderer.invoke(IPC_CHANNELS.memory.listDiaries),
     readDiary: (date) => ipcRenderer.invoke(IPC_CHANNELS.memory.readDiary, date),
     writeDiary: (date, markdown) =>

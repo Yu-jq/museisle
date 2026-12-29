@@ -1,26 +1,55 @@
-import { useEffect } from 'react'
+/**
+ * Top-level MuseIsle workspace layout orchestrating routes, modals, lazy views, and toasts.
+ *
+ * Responsibility: mount Sidebar, persistent MuseViewportHost, route views (lazy SettingsView/MemoryView), error boundaries, and modals
+ * Features: workspace routing, keyboard command palette shortcut, native-view overlay isolation
+ * Depends on: react, lucide-react, cn, useAppStore, domain view/modal components
+ */
+
+import { Suspense, lazy, useEffect, type ReactNode } from 'react'
 import { AlertCircle, CheckCircle2, Info, ShieldAlert, X } from 'lucide-react'
 import { AccountModal } from '@/components/accounts/AccountModal'
 import { VisibilityToggleModal } from '@/components/accounts/VisibilityToggleModal'
 import { CommandPalette } from '@/components/common/CommandPalette'
+import { CrashNotice, ErrorBoundary } from '@/components/common/ErrorBoundary'
 import { ApprovalToast } from '@/components/mcp/ApprovalToast'
-import { MemoryView } from '@/components/memory/MemoryView'
 import { MuseViewportHost } from '@/components/muse/MuseViewportHost'
 import { OrchestratorView } from '@/components/orchestrator/OrchestratorView'
 import { RoomsView } from '@/components/rooms/RoomsView'
-import { SettingsView } from '@/components/settings/SettingsView'
 import { Sidebar } from '@/components/sidebar/Sidebar'
 import { cn } from '@/lib/cn'
 import { useAppStore } from '@/store/useAppStore'
 
+const MemoryView = lazy(() =>
+  import('@/components/memory/MemoryView').then((m) => ({ default: m.MemoryView }))
+)
+const SettingsView = lazy(() =>
+  import('@/components/settings/SettingsView').then((m) => ({ default: m.SettingsView }))
+)
+
+function RouteLoadingFallback() {
+  return (
+    <div className="flex flex-1 items-center justify-center text-[13px] text-ink-muted">
+      正在加载…
+    </div>
+  )
+}
+
 function ToastStack() {
   const toasts = useAppStore((s) => s.toasts)
   const dismissToast = useAppStore((s) => s.dismissToast)
+  const activeRoute = useAppStore((s) => s.activeRoute)
 
   if (toasts.length === 0) return null
 
   return (
-    <div className="pointer-events-none fixed top-3 right-4 z-50 flex w-[340px] flex-col gap-2">
+    <div
+      className={cn(
+        'pointer-events-none fixed z-50 flex flex-col gap-2',
+        // The native Muse page is drawn above the DOM and would cover toasts, so keep them in the sidebar.
+        activeRoute === 'muse' ? 'bottom-12 left-2 w-[244px]' : 'top-3 right-4 w-[340px]'
+      )}
+    >
       {toasts.map((toast) => {
         const Icon =
           toast.tone === 'success'
@@ -70,6 +99,31 @@ function ToastStack() {
   )
 }
 
+/** A crashing dialog closes itself and says so, instead of taking the whole window down. */
+function DialogBoundary({
+  open,
+  onClose,
+  children
+}: {
+  open: boolean
+  onClose: () => void
+  children: ReactNode
+}) {
+  const pushToast = useAppStore((s) => s.pushToast)
+  return (
+    <ErrorBoundary
+      resetKey={open}
+      fallback={() => null}
+      onError={(error) => {
+        onClose()
+        pushToast({ tone: 'error', title: '窗口出错，已自动关闭', detail: error.message })
+      }}
+    >
+      {children}
+    </ErrorBoundary>
+  )
+}
+
 export function App() {
   const activeRoute = useAppStore((s) => s.activeRoute)
   const bootstrap = useAppStore((s) => s.bootstrap)
@@ -77,6 +131,10 @@ export function App() {
   const openCommandPalette = useAppStore((s) => s.openCommandPalette)
   const closeCommandPalette = useAppStore((s) => s.closeCommandPalette)
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen)
+  const accountModalOpen = useAppStore((s) => s.accountModal.open)
+  const closeAccountModal = useAppStore((s) => s.closeAccountModal)
+  const visibilityModalOpen = useAppStore((s) => s.visibilityModal.open)
+  const closeVisibilityModal = useAppStore((s) => s.closeVisibilityModal)
 
   useEffect(() => {
     void bootstrap()
@@ -105,25 +163,30 @@ export function App() {
 
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-main">
         {/* Keep MuseViewportHost mounted so it reliably calls views.hideAll() on route switches */}
-        <div
-          className={cn(
-            'flex min-h-0 flex-1 flex-col',
-            activeRoute !== 'muse' && 'hidden'
-          )}
-        >
+        <div className={cn('flex min-h-0 flex-1 flex-col', activeRoute !== 'muse' && 'hidden')}>
           <MuseViewportHost />
         </div>
 
-        {activeRoute === 'orchestrator' && <OrchestratorView />}
-        {activeRoute === 'rooms' && <RoomsView />}
-        {activeRoute === 'memory' && <MemoryView />}
-        {activeRoute === 'settings' && <SettingsView />}
+        <ErrorBoundary resetKey={activeRoute} fallback={(error) => <CrashNotice error={error} />}>
+          <Suspense fallback={<RouteLoadingFallback />}>
+            {activeRoute === 'orchestrator' && <OrchestratorView />}
+            {activeRoute === 'rooms' && <RoomsView />}
+            {activeRoute === 'memory' && <MemoryView />}
+            {activeRoute === 'settings' && <SettingsView />}
+          </Suspense>
+        </ErrorBoundary>
       </main>
 
       {/* Modals & Floating Overlays (all trigger native view hiding via MuseViewportHost) */}
-      <AccountModal />
-      <VisibilityToggleModal />
-      <CommandPalette />
+      <DialogBoundary open={accountModalOpen} onClose={closeAccountModal}>
+        <AccountModal />
+      </DialogBoundary>
+      <DialogBoundary open={visibilityModalOpen} onClose={closeVisibilityModal}>
+        <VisibilityToggleModal />
+      </DialogBoundary>
+      <DialogBoundary open={commandPaletteOpen} onClose={closeCommandPalette}>
+        <CommandPalette />
+      </DialogBoundary>
       <ApprovalToast />
       <ToastStack />
     </div>

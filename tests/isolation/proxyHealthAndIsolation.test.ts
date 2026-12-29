@@ -6,41 +6,43 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { IsolationAlertEvent } from '@shared/ipc'
 import { BLOCKING_PROXY_RULE } from '@shared/proxyUrl'
+import { getSiteProviderSpec } from '@shared/siteProviders'
 import {
   applyFingerprintViaCdp,
   buildFingerprintInitScript,
   type CdpDebuggerLike
-} from '../../src/main/isolation/fingerprintProfile'
-import { LocalProxyBridgeManager } from '../../src/main/isolation/localProxyBridge'
+} from '../../src/main/isolation/views/fingerprintProfile'
+import { LocalProxyBridge } from '../../src/main/isolation/proxy/localProxyBridge'
 import {
   evaluatePopupOpenRequest,
   installSessionHeaderGuard
-} from '../../src/main/isolation/oauthGuard'
+} from '../../src/main/isolation/views/oauthGuard'
 import {
   clearDirectExitIpCache,
   isLoopbackProxyUrl,
   parseCloudflareTrace,
   suggestGeoProfileForCountry,
   verifyAccountEgress
-} from '../../src/main/isolation/proxyHealthCheck'
+} from '../../src/main/isolation/proxy/proxyHealthCheck'
 import {
   detectSystemProxy,
   parsePacProxyString,
   resolveConfiguredRelayProxy
-} from '../../src/main/isolation/systemProxy'
+} from '../../src/main/isolation/proxy/systemProxy'
 import type {
   BrowserWindowLike,
   SessionLike,
   WebContentsLike,
   WebContentsViewLike
-} from '../../src/main/isolation/runtimeProvider'
+} from '../../src/main/isolation/views/runtimeProvider'
 import {
   ElectronIsolatedRuntime,
-  MUSE_ENTRY_URL,
   getAccountPartition,
   type CreateViewParams
-} from '../../src/main/isolation/viewManager'
+} from '../../src/main/isolation/views/accountRuntime'
 import { AppStore } from '../../src/main/store/appStore'
+
+const MUSE_ENTRY_URL = getSiteProviderSpec('muse').entryUrl
 
 // -----------------------------------------------------------------------------
 // Mock Electron harness (session, WebContentsView, BrowserWindow, CDP debugger)
@@ -319,13 +321,14 @@ describe('proxyHealthCheck & pre-launch anti-chain-ban egress verification', () 
     // Must not issue a redundant direct-IP probe for loopback proxies.
     expect(directProbeCalls).toEqual(['http://127.0.0.1:7890'])
 
-    // Cross-account exit-IP collision MUST still block a second account on the same exit IP.
+    // Cross-account exit-IP collision blocks a second account when explicit cap=1 is set.
     const updated1 = await store.updateAccount(acc1.id, { lastVerifiedExitIp: '203.0.113.55' })
     const collisionRes = await verifyAccountEgress({
       account: acc2,
       proxyUrl: 'socks5://localhost:7891',
       otherAccounts: [updated1, acc2],
       enforceExitIpCheck: true,
+      maxAccountsPerProxy: 1,
       directExitIp: '203.0.113.55',
       probeOptions: {
         fetchImpl: async () => new Response('ip=203.0.113.55\nloc=JP\n', { status: 200 })
@@ -353,13 +356,30 @@ describe('proxyHealthCheck & pre-launch anti-chain-ban egress verification', () 
     expect(failedRes.collision.reason).toBe('probe_failed')
   })
 
-  it('blocks launch when exit IP collides with another active account', async () => {
+  it('blocks launch when exit IP collides with another active account under explicit cap=1, and allows with live count under default unlimited (0)', async () => {
     const store = makeStore()
     const acc1 = await store.createAccount({ name: 'Muse One', strictProxyOnly: true })
     const updated1 = await store.updateAccount(acc1.id, { lastVerifiedExitIp: '203.0.113.99' })
     const acc2 = await store.createAccount({ name: 'Muse Two', strictProxyOnly: true })
 
-    const res = await verifyAccountEgress({
+    // Explicit cap=1 still blocks collision
+    const strictRes = await verifyAccountEgress({
+      account: acc2,
+      proxyUrl: 'http://127.0.0.1:8081',
+      otherAccounts: [updated1, acc2],
+      enforceExitIpCheck: true,
+      maxAccountsPerProxy: 1,
+      directExitIp: '198.51.100.1',
+      probeOptions: {
+        fetchImpl: async () => new Response('ip=203.0.113.99\nloc=SG\n', { status: 200 })
+      }
+    })
+    expect(strictRes.ok).toBe(false)
+    expect(strictRes.collision.reason).toBe('collides_with_account')
+    expect(strictRes.collision.collidingAccountId).toBe(acc1.id)
+
+    // Default unlimited mode (0) allows sharing the same exit IP and reports how many accounts use it
+    const unlimitedRes = await verifyAccountEgress({
       account: acc2,
       proxyUrl: 'http://127.0.0.1:8081',
       otherAccounts: [updated1, acc2],
@@ -369,10 +389,9 @@ describe('proxyHealthCheck & pre-launch anti-chain-ban egress verification', () 
         fetchImpl: async () => new Response('ip=203.0.113.99\nloc=SG\n', { status: 200 })
       }
     })
-
-    expect(res.ok).toBe(false)
-    expect(res.collision.reason).toBe('collides_with_account')
-    expect(res.collision.collidingAccountId).toBe(acc1.id)
+    expect(unlimitedRes.ok).toBe(true)
+    expect(unlimitedRes.collision.sharedAccountCount).toBe(2)
+    expect(unlimitedRes.collision.sharedAccountNames).toEqual(['Muse One'])
   })
 
   it('passes when exit IP is unique and distinct from direct IP', async () => {
@@ -441,9 +460,22 @@ describe('fingerprintProfile & oauthGuard', () => {
       sandbox: true
     })
 
+    // External URLs must NEVER open silently without user confirmation (would leak real IP outside proxy).
+    const unconfirmedRes = evaluatePopupOpenRequest('https://docs.example.com/guide', {
+      partition,
+      fingerprint: acc.fingerprint,
+      confirmExternalOpen: () => false,
+      openExternal: (u) => {
+        openedExternal.push(u)
+      }
+    })
+    expect(unconfirmedRes.action).toBe('deny')
+    expect(openedExternal).toEqual([])
+
     const externalRes = evaluatePopupOpenRequest('https://docs.example.com/guide', {
       partition,
       fingerprint: acc.fingerprint,
+      confirmExternalOpen: () => true,
       openExternal: (u) => {
         openedExternal.push(u)
       }
@@ -496,7 +528,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     await runtime.dispose()
   })
 
-  it('blocks activation and applies BLOCKING_PROXY_RULE on exit-IP collision', async () => {
+  it('blocks activation on exit-IP collision when explicit cap=1, and allows sharing with live IP count by default', async () => {
     const store = makeStore()
     const harness = createMockHarness()
     const alerts: IsolationAlertEvent[] = []
@@ -505,9 +537,19 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     await store.updateAccount(acc1.id, { lastVerifiedExitIp: '203.0.113.55' })
     const acc2 = await store.createAccount({ name: 'Colliding Muse', strictProxyOnly: true })
 
+    // 1. Explicit cap=1 blocks activation
+    await store.updateSettings({
+      isolation: { ...store.getSettings().isolation, maxAccountsPerProxy: 1 }
+    })
+
+    const bridgeManager = new LocalProxyBridge()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45556')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+
     const runtime = new ElectronIsolatedRuntime({
       store,
       teamPreloadPath: '/mock/museTeamPreload.js',
+      bridgeManager,
       electronDeps: harness.deps,
       resolveProxyUrl: async () => 'http://127.0.0.1:9999',
       verifyEgress: async (params) =>
@@ -521,18 +563,133 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
       onIsolationAlert: (a) => alerts.push(a)
     })
 
-    const snap = await runtime.activateAccount(acc2.id, { x: 0, y: 0, width: 800, height: 600 })
-    expect(snap.liveState).toBe('blocked')
-    expect(snap.network.proxyStatus).toBe('blocked_fail_closed')
+    const blockedSnap = await runtime.activateAccount(acc2.id, {
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600
+    })
+    expect(blockedSnap.liveState).toBe('blocked')
+    expect(blockedSnap.network.proxyStatus).toBe('blocked_fail_closed')
     expect(harness.createdViews.length).toBe(0)
     expect(alerts.some((a) => a.code === 'exit_ip_collision')).toBe(true)
+
+    // 2. Switching back to unlimited (0) allows launch on same exit IP and reports live count=2
+    await store.updateSettings({
+      isolation: { ...store.getSettings().isolation, maxAccountsPerProxy: 0 }
+    })
+    const allowedSnap = await runtime.activateAccount(acc2.id, {
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600
+    })
+    expect(allowedSnap.liveState).toBe('idle')
+    expect(allowedSnap.network.proxyStatus).toBe('connected')
+    expect(allowedSnap.network.ipSharedAccountCount).toBe(2)
+    expect([...(allowedSnap.network.ipSharedAccountNames ?? [])].sort()).toEqual([
+      'Colliding Muse',
+      'Existing Muse'
+    ])
+    await runtime.dispose()
+  })
+
+  it('does not kill an active core tunnel when concurrent checkAccountCollision finishes while another account is preparing on the same slot', async () => {
+    const store = makeStore()
+    const harness = createMockHarness()
+    const { added } = await store.addProxySlots([
+      {
+        label: 'Shared-Core-Slot',
+        creds: { scheme: 'socks5h', host: '203.0.113.200', port: 443 },
+        protocol: 'vless',
+        coreManaged: true
+      }
+    ])
+    const slot = added[0]!
+    const acc1 = await store.createAccount({
+      name: 'Preparing Muse',
+      proxySlotId: slot.id,
+      strictProxyOnly: true
+    })
+    const acc2 = await store.createAccount({
+      name: 'Checking Muse',
+      proxySlotId: slot.id,
+      strictProxyOnly: true
+    })
+
+    const stoppedSlots: string[] = []
+    const fakeCoreManager = {
+      stopSlotTunnel: async (slotId: string) => {
+        stoppedSlots.push(slotId)
+      },
+      closeAll: async () => undefined
+    } as unknown as import('../../src/main/isolation/proxy/mihomoCore').MihomoCore
+
+    const bridgeManager = new LocalProxyBridge()
+    vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45557')
+    vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
+
+    let releasePrepVerify!: () => void
+    const prepVerifyEntered = new Promise<void>((resolve) => {
+      void resolve
+    })
+    let markPrepEntered!: () => void
+    const prepEnteredPromise = new Promise<void>((resolve) => {
+      markPrepEntered = resolve
+    })
+    const prepHold = new Promise<void>((resolve) => {
+      releasePrepVerify = resolve
+    })
+    void prepVerifyEntered
+
+    const runtime = new ElectronIsolatedRuntime({
+      store,
+      coreManager: fakeCoreManager,
+      bridgeManager,
+      teamPreloadPath: '/mock/museTeamPreload.js',
+      electronDeps: harness.deps,
+      resolveProxyUrl: async () => 'http://127.0.0.1:29999',
+      verifyEgress: async (params) => {
+        if (params.account.id === acc1.id) {
+          markPrepEntered()
+          await prepHold
+        }
+        return verifyAccountEgress({
+          ...params,
+          directExitIp: '198.51.100.1',
+          probeOptions: {
+            fetchImpl: async () => new Response('ip=203.0.113.200\nloc=JP\n', { status: 200 })
+          }
+        })
+      }
+    })
+
+    // Start activating acc1; pause right in the middle of Step 3 (proxyReady is still false!)
+    const activatePromise = runtime.activateAccount(acc1.id, {
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600
+    })
+    await prepEnteredPromise
+
+    // Concurrently run checkAccountCollision on acc2 sharing the same core slot and finish it
+    const checkRes = await runtime.checkAccountCollision(acc2.id)
+    expect(checkRes.ok).toBe(true)
+    // Tunnel MUST NOT have been stopped while acc1 is still preparing!
+    expect(stoppedSlots).toEqual([])
+
+    releasePrepVerify()
+    const snap = await activatePromise
+    expect(snap.liveState).toBe('idle')
+    expect(snap.network.proxyStatus).toBe('connected')
     await runtime.dispose()
   })
 
   it('attaches museTeamPreload ONLY to team accounts, NEVER to standalone, and recreates view on visibility switch', async () => {
     const store = makeStore()
     const harness = createMockHarness()
-    const bridgeManager = new LocalProxyBridgeManager()
+    const bridgeManager = new LocalProxyBridge()
     vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45555')
     vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
 
@@ -572,7 +729,12 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     })
     runtime.attachWindow(harness.window)
 
-    const teamSnap = await runtime.activateAccount(teamAcc.id, { x: 0, y: 0, width: 800, height: 600 })
+    const teamSnap = await runtime.activateAccount(teamAcc.id, {
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600
+    })
     expect(teamSnap.network.bridgeInjected).toBe(true)
     expect(harness.createdViews[0]!.params.preloadPath).toBe('/mock/museTeamPreload.js')
     expect(harness.createdViews[0]!.webrtcPolicies).toEqual(['disable_non_proxied_udp'])
@@ -606,7 +768,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     const store = makeStore()
     await store.updateSettings({ isolation: { warmPoolSize: 2 } as never })
     const harness = createMockHarness()
-    const bridgeManager = new LocalProxyBridgeManager()
+    const bridgeManager = new LocalProxyBridge()
     vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45556')
     vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
 
@@ -659,7 +821,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
   it('initializes unlaunched strict-proxy accounts in standby, bootstraps about:blank before CDP, ignores subframe load errors, and clears blocked state after checkAccountCollision', async () => {
     const store = makeStore()
     const harness = createMockHarness()
-    const bridgeManager = new LocalProxyBridgeManager()
+    const bridgeManager = new LocalProxyBridge()
     vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45558')
     vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
 
@@ -727,7 +889,12 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     expect(initialSnap.network.proxyStatus).toBe('standby')
 
     // Failing verification transitions to blocked_fail_closed.
-    const blockedSnap = await runtime.activateAccount(acc.id, { x: 0, y: 0, width: 800, height: 600 })
+    const blockedSnap = await runtime.activateAccount(acc.id, {
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600
+    })
     expect(blockedSnap.liveState).toBe('blocked')
     expect(blockedSnap.network.proxyStatus).toBe('blocked_fail_closed')
 
@@ -740,17 +907,31 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     expect(recoveredSnap.network.proxyStatus).toBe('standby')
 
     // Activation bootstraps about:blank BEFORE CDP attach, then loads MUSE_ENTRY_URL.
-    const activeSnap = await runtime.activateAccount(acc.id, { x: 0, y: 0, width: 800, height: 600 })
+    const activeSnap = await runtime.activateAccount(acc.id, {
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 600
+    })
     expect(activeSnap.liveState).toBe('idle')
     expect(activeSnap.network.proxyStatus).toBe('connected')
     expect(timeline.indexOf('load:about:blank')).toBeGreaterThanOrEqual(0)
     expect(timeline.indexOf('cdp:attach')).toBeGreaterThan(timeline.indexOf('load:about:blank'))
-    expect(timeline.indexOf(`load:${MUSE_ENTRY_URL}`)).toBeGreaterThan(timeline.indexOf('cdp:attach'))
+    expect(timeline.indexOf(`load:${MUSE_ENTRY_URL}`)).toBeGreaterThan(
+      timeline.indexOf('cdp:attach')
+    )
     // `about:blank` must NOT fire `onTeamViewLoaded`; only `MUSE_ENTRY_URL` does.
     expect(teamLoadedEvents).toEqual([acc.id])
 
     // Subframe did-fail-load MUST NOT mark account as error.
-    harness.createdViews[0]!.emit('did-fail-load', {}, -105, 'ERR_NAME_NOT_RESOLVED', 'https://ad.test', false)
+    harness.createdViews[0]!.emit(
+      'did-fail-load',
+      {},
+      -105,
+      'ERR_NAME_NOT_RESOLVED',
+      'https://ad.test',
+      false
+    )
     expect(runtime.getAccountRuntimeSnapshot(acc.id).liveState).toBe('idle')
 
     await runtime.dispose()
@@ -759,7 +940,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
   it('reuses already-warm healthy views on repeated activateAccount without re-probing proxy, closing connections, or looping onAccountUpdated', async () => {
     const store = makeStore()
     const harness = createMockHarness()
-    const bridgeManager = new LocalProxyBridgeManager()
+    const bridgeManager = new LocalProxyBridge()
     vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:45559')
     vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
 
@@ -852,7 +1033,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     expect(res.error).toContain('CDP command timed out')
   })
 
-  it('LocalProxyBridgeManager forwards HTTP requests and triggers Fail-Closed callback on unexpected close', async () => {
+  it('LocalProxyBridge forwards HTTP requests and triggers Fail-Closed callback on unexpected close', async () => {
     // Tiny mock upstream HTTP proxy server on loopback
     let upstreamServer: Server | undefined
     const upstreamPort = await new Promise<number>((resolve) => {
@@ -866,7 +1047,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
       })
     })
 
-    const manager = new LocalProxyBridgeManager()
+    const manager = new LocalProxyBridge()
     const bridgeErrors: Array<{ accountId: string; err: Error }> = []
     try {
       const localUrl = await manager.start('acc-bridge-1', `http://127.0.0.1:${upstreamPort}`, {
@@ -995,7 +1176,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
 
     // Runtime cascading quarantine: quarantining acc1 immediately Fail-Closes acc2 & acc3
     const harness = createMockHarness()
-    const bridgeManager = new LocalProxyBridgeManager()
+    const bridgeManager = new LocalProxyBridge()
     vi.spyOn(bridgeManager, 'start').mockResolvedValue('http://127.0.0.1:49011')
     vi.spyOn(bridgeManager, 'stop').mockResolvedValue()
     const alerts: IsolationAlertEvent[] = []
@@ -1031,9 +1212,9 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     expect(
       alerts.some((a) => a.accountId === acc2.id && a.code === 'shared_proxy_quarantined')
     ).toBe(true)
-    expect(
-      alerts.some((a) => a.accountId === acc1.id && a.code === 'account_quarantined')
-    ).toBe(true)
+    expect(alerts.some((a) => a.accountId === acc1.id && a.code === 'account_quarantined')).toBe(
+      true
+    )
 
     await runtime.dispose()
   })
@@ -1054,7 +1235,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     })
 
     const harness = createMockHarness()
-    const bridgeManager = new LocalProxyBridgeManager()
+    const bridgeManager = new LocalProxyBridge()
     let seenRelayInBridge: string | undefined
     vi.spyOn(bridgeManager, 'start').mockImplementation(async (_accountId, _upstreamUrl, opts) => {
       seenRelayInBridge = opts?.relayProxyUrl
@@ -1104,7 +1285,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
     await runtime.dispose()
   })
 
-  it('LocalProxyBridgeManager chains CONNECT tunnels through an upstream Mainland relay proxy', async () => {
+  it('LocalProxyBridge chains CONNECT tunnels through an upstream Mainland relay proxy', async () => {
     // 1. Mock target TCP echo server
     let targetServer: net.Server | undefined
     const targetPort = await new Promise<number>((resolve) => {
@@ -1164,7 +1345,7 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
       })
     })
 
-    const manager = new LocalProxyBridgeManager()
+    const manager = new LocalProxyBridge()
     try {
       const localUrl = await manager.start('acc-chain-1', `http://overseas.mock:${overseasPort}`, {
         relayProxyUrl: `http://127.0.0.1:${relayPort}`
@@ -1173,7 +1354,9 @@ describe('ElectronIsolatedRuntime: Fail-Closed, collision rejection, standalone 
 
       const responseText = await new Promise<string>((resolve, reject) => {
         const sock = net.connect(bridgePort, '127.0.0.1', () => {
-          sock.write(`CONNECT 127.0.0.1:${targetPort} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`)
+          sock.write(
+            `CONNECT 127.0.0.1:${targetPort} HTTP/1.1\r\nHost: 127.0.0.1:${targetPort}\r\n\r\n`
+          )
         })
         let headerDone = false
         let buf = ''

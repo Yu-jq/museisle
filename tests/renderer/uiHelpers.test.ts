@@ -5,18 +5,23 @@ import type {
   MuseAccount,
   ProxySlot
 } from '@shared/types'
+import { buildAccountActivationKey } from '@/components/muse/useViewportSync'
 import {
-  computeSplitBounds,
-  countryCodeToFlag,
-  extractActiveMentionQuery,
   filterAccountsByQuery,
-  formatProxyBadge,
   getAvatarMeta,
+  groupAccountsByProvider,
+  partitionAccounts
+} from '@/lib/accountGrouping'
+import {
+  countryCodeToFlag,
+  describeNetworkAudit,
+  formatProxyBadge,
   getLiveStateMeta,
-  parseMentions,
-  partitionAccounts,
-  shouldHideNativeViews
-} from '@/lib/uiHelpers'
+  getNetworkNotice,
+  isNetworkLive
+} from '@/lib/accountStatusText'
+import { extractActiveMentionQuery, parseMentions } from '@/lib/roomMentions'
+import { computeSplitBounds, shouldHideNativeViews } from '@/lib/viewportLayout'
 import { resolveEffectiveTheme, useAppStore } from '@/store/useAppStore'
 
 const BASE_FINGERPRINT: FingerprintProfile = {
@@ -107,7 +112,13 @@ function makeRuntime(
 describe('partitionAccounts', () => {
   it('separates team and standalone accounts and sorts pinned accounts first', () => {
     const accounts: MuseAccount[] = [
-      makeAccount({ id: 't2', name: 'Muse 写作', visibility: 'team', pinned: false, createdAt: 200 }),
+      makeAccount({
+        id: 't2',
+        name: 'Muse 写作',
+        visibility: 'team',
+        pinned: false,
+        createdAt: 200
+      }),
       makeAccount({
         id: 's2',
         name: 'Muse 私人B',
@@ -115,8 +126,20 @@ describe('partitionAccounts', () => {
         pinned: false,
         createdAt: 300
       }),
-      makeAccount({ id: 't1', name: 'Muse 架构', visibility: 'team', pinned: true, createdAt: 400 }),
-      makeAccount({ id: 't3', name: 'Muse 调研', visibility: 'team', pinned: false, createdAt: 100 }),
+      makeAccount({
+        id: 't1',
+        name: 'Muse 架构',
+        visibility: 'team',
+        pinned: true,
+        createdAt: 400
+      }),
+      makeAccount({
+        id: 't3',
+        name: 'Muse 调研',
+        visibility: 'team',
+        pinned: false,
+        createdAt: 100
+      }),
       makeAccount({
         id: 's1',
         name: 'Muse 私人A',
@@ -226,11 +249,85 @@ describe('countryCodeToFlag & formatProxyBadge', () => {
 
     const quarantinedProxy = makeProxy({ id: 'p2', status: 'quarantined' })
     expect(
-      formatProxyBadge(makeAccount({ id: 'a5', name: 'Muse 5', proxySlotId: 'p2' }), quarantinedProxy)
+      formatProxyBadge(
+        makeAccount({ id: 'a5', name: 'Muse 5', proxySlotId: 'p2' }),
+        quarantinedProxy
+      )
     ).toMatchObject({
       label: '代理已隔离',
       tone: 'error'
     })
+  })
+})
+
+describe('network status text and notices', () => {
+  const account = makeAccount({ id: 'a1', name: 'Muse 1', proxySlotId: 'p1' })
+  const proxy = makeProxy({ id: 'p1' })
+  const withNetwork = (
+    network: Partial<AccountRuntimeSnapshot['network']>,
+    liveState: AccountRuntimeSnapshot['liveState'] = 'idle'
+  ): AccountRuntimeSnapshot =>
+    makeRuntime('a1', { liveState, network: { ...makeRuntime('a1').network, ...network } })
+
+  it('names the state instead of calling every warning "to be checked"', () => {
+    const status = (runtime: AccountRuntimeSnapshot) =>
+      formatProxyBadge(account, proxy, runtime).status
+    expect(status(withNetwork({}))).toBe('防泄漏正常')
+    expect(status(withNetwork({ latencyMs: 1533 }))).toBe('延迟偏高')
+    expect(status(withNetwork({ proxyStatus: 'standby' }, 'connecting'))).toBe('正在连接节点')
+    expect(status(withNetwork({ proxyStatus: 'standby' }, 'offline'))).toBe('未连接')
+    expect(status(withNetwork({ nodeUnreachable: { since: 1, message: 'x' } }))).toBe('节点无响应')
+    expect(status(withNetwork({ pageLoadError: { message: 'ERR_TIMED_OUT' } }, 'error'))).toBe(
+      '页面打不开'
+    )
+    expect(status(withNetwork({ proxyStatus: 'blocked_fail_closed' }, 'blocked'))).toBe(
+      '已断网保护'
+    )
+  })
+
+  it('explains node, block and page failures, and stays silent when all is well', () => {
+    expect(getNetworkNotice(withNetwork({}))).toBeUndefined()
+    expect(getNetworkNotice(undefined)).toBeUndefined()
+    expect(
+      getNetworkNotice(
+        withNetwork({ nodeUnreachable: { since: 1, message: '代理节点无响应：超时' } })
+      )
+    ).toMatchObject({ tone: 'error', text: expect.stringContaining('代理节点无响应：超时') })
+    expect(
+      getNetworkNotice(
+        withNetwork({ proxyStatus: 'blocked_fail_closed', lastError: '节点拒绝连接' })
+      )
+    ).toEqual({ tone: 'error', text: '节点拒绝连接' })
+    expect(getNetworkNotice(withNetwork({ pageLoadError: { message: 'ERR_X' } }))?.text).toContain(
+      '正在检查节点'
+    )
+    expect(
+      getNetworkNotice(withNetwork({ pageLoadError: { message: 'ERR_X', nodeOk: true } }))?.text
+    ).toContain('节点本身能联网')
+  })
+
+  it('treats stored results as current only while connected', () => {
+    expect(isNetworkLive(withNetwork({}))).toBe(true)
+    expect(isNetworkLive(withNetwork({ proxyStatus: 'standby' }))).toBe(false)
+    expect(isNetworkLive(withNetwork({ nodeUnreachable: { since: 1, message: 'x' } }))).toBe(false)
+    expect(isNetworkLive(undefined)).toBe(false)
+  })
+
+  it('never reports success from the audit of a dead or unconnected node', () => {
+    expect(describeNetworkAudit(withNetwork({}).network, 1)).toMatchObject({
+      tone: 'success',
+      detail: expect.stringContaining('198.51.100.24')
+    })
+    const dead = withNetwork({
+      nodeUnreachable: { since: 1, message: '代理节点无响应：超时' }
+    }).network
+    expect(describeNetworkAudit(dead, 1)).toMatchObject({
+      tone: 'error',
+      detail: expect.stringContaining('超时')
+    })
+    expect(describeNetworkAudit(withNetwork({ proxyStatus: 'standby' }).network, 1).tone).toBe(
+      'warning'
+    )
   })
 })
 
@@ -322,7 +419,6 @@ describe('useAppStore UI state & theme defaults', () => {
       activeRoute: 'muse',
       selectedAccountId: null,
       overlayLockCount: 0,
-      standaloneCollapsed: false,
       commandPaletteOpen: false,
       accountModal: { open: false, mode: 'create' },
       visibilityModal: { open: false, accountId: null, targetVisibility: 'standalone' }
@@ -355,13 +451,109 @@ describe('useAppStore UI state & theme defaults', () => {
     expect(useAppStore.getState().accountModal).toEqual({
       open: true,
       mode: 'create',
+      defaultProvider: 'muse',
       defaultVisibility: 'standalone'
     })
+    store.openCreateAccountModal('team', 'hark')
+    expect(useAppStore.getState().accountModal).toEqual({
+      open: true,
+      mode: 'create',
+      defaultProvider: 'hark',
+      defaultVisibility: 'standalone'
+    })
+    store.toggleProviderCollapsed('hark')
+    expect(useAppStore.getState().collapsedProviders.hark).toBe(true)
+    store.toggleProviderCollapsed('hark')
+    expect(useAppStore.getState().collapsedProviders.hark).toBe(false)
     store.closeAccountModal()
     expect(useAppStore.getState().accountModal.open).toBe(false)
 
     store.selectAccount('acc-1')
     expect(useAppStore.getState().selectedAccountId).toBe('acc-1')
     expect(useAppStore.getState().activeRoute).toBe('muse')
+  })
+})
+
+describe('Multi-platform grouping & isolation in renderer helpers', () => {
+  it('groups Muse, Hark, and Hey Momo in canonical order and excludes non-Muse from team and mentions', () => {
+    const legacyMuse = makeAccount({
+      id: 'm-legacy',
+      name: 'Muse Legacy',
+      provider: undefined,
+      visibility: 'team',
+      pinned: false,
+      createdAt: 100
+    })
+    const pinnedMuse = makeAccount({
+      id: 'm-pinned',
+      name: 'Muse Pinned',
+      provider: 'muse',
+      visibility: 'team',
+      pinned: true,
+      createdAt: 200
+    })
+    const tamperedHark = makeAccount({
+      id: 'h-1',
+      name: 'Hark Lab',
+      provider: 'hark',
+      visibility: 'team',
+      pinned: false,
+      createdAt: 300
+    })
+    const momo = makeAccount({
+      id: 'mo-1',
+      name: 'Momo Daily',
+      provider: 'heymomo',
+      visibility: 'standalone',
+      pinned: false,
+      createdAt: 400
+    })
+
+    const groups = groupAccountsByProvider([legacyMuse, pinnedMuse, tamperedHark, momo])
+    expect(groups.map((g) => g.provider)).toEqual(['muse', 'hark', 'heymomo'])
+    expect(groups[0]!.accounts.map((a) => a.id)).toEqual(['m-pinned', 'm-legacy'])
+    expect(groups[1]!.accounts.map((a) => a.id)).toEqual(['h-1'])
+    expect(groups[2]!.accounts.map((a) => a.id)).toEqual(['mo-1'])
+
+    const partitioned = partitionAccounts([legacyMuse, tamperedHark, momo])
+    expect(partitioned.team.map((a) => a.id)).toEqual(['m-legacy'])
+    expect(partitioned.standalone.map((a) => a.id)).toEqual(['h-1', 'mo-1'])
+
+    expect(
+      parseMentions('@Hark Lab @Momo Daily @Muse Legacy 请处理', [
+        legacyMuse,
+        tamperedHark,
+        momo
+      ]).map((a) => a.id)
+    ).toEqual(['m-legacy'])
+
+    expect(
+      filterAccountsByQuery([legacyMuse, tamperedHark, momo], 'hark').map((a) => a.id)
+    ).toEqual(['h-1'])
+    expect(
+      filterAccountsByQuery([legacyMuse, tamperedHark, momo], 'momo').map((a) => a.id)
+    ).toEqual(['mo-1'])
+    expect(
+      filterAccountsByQuery([legacyMuse, tamperedHark, momo], 'hey-momo.com').map((a) => a.id)
+    ).toEqual(['mo-1'])
+  })
+})
+
+describe('buildAccountActivationKey', () => {
+  it('changes when microphoneAccess transitions from allowed to blocked or undefined', () => {
+    expect(buildAccountActivationKey(null)).toBe('')
+
+    const allowed = makeAccount({ id: 'mic-1', name: 'Momo', microphoneAccess: 'allowed' })
+    const blocked = makeAccount({ id: 'mic-1', name: 'Momo', microphoneAccess: 'blocked' })
+    const unset = makeAccount({ id: 'mic-1', name: 'Momo', microphoneAccess: undefined })
+
+    const allowedKey = buildAccountActivationKey(allowed)
+    const blockedKey = buildAccountActivationKey(blocked)
+    const unsetKey = buildAccountActivationKey(unset)
+
+    expect(allowedKey).not.toBe(blockedKey)
+    expect(allowedKey).not.toBe(unsetKey)
+    expect(blockedKey).not.toBe(unsetKey)
+    expect(buildAccountActivationKey({ ...allowed })).toBe(allowedKey)
   })
 })
