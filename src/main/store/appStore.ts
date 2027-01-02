@@ -13,6 +13,10 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import {
+  buildHostFingerprintTemplate,
+  type HostEnvironment
+} from '@shared/fingerprintTemplates'
+import {
   DEFAULT_GEO_COUNTRY,
   FALLBACK_GEO_PROFILE,
   inferRegionCodeFromTimezone,
@@ -103,27 +107,19 @@ export function createDefaultSettings(): AppSettings {
   }
 }
 
-const CHROME_VERSIONS = ['134.0.6998.166', '135.0.7049.85', '136.0.7103.93'] as const
-const SCREEN_PROFILES: ReadonlyArray<FingerprintProfile['screen']> = [
-  { width: 1920, height: 1080, colorDepth: 24, devicePixelRatio: 1 },
-  { width: 1920, height: 1080, colorDepth: 24, devicePixelRatio: 1.25 },
-  { width: 2560, height: 1440, colorDepth: 24, devicePixelRatio: 1.25 },
-  { width: 1440, height: 900, colorDepth: 24, devicePixelRatio: 2 }
-]
-const CONCURRENCY_BUCKETS = [4, 8, 12, 16] as const
-const MEMORY_BUCKETS = [8, 16] as const
-
 export function createDeterministicFingerprint(
   seedInput?: string,
-  overrides?: Partial<FingerprintProfile>
+  overrides?: Partial<FingerprintProfile>,
+  hostEnv?: HostEnvironment
 ): FingerprintProfile {
   const profileSeed = overrides?.profileSeed ?? seedInput ?? randomUUID()
   const digest = createHash('sha256').update(profileSeed).digest()
-  const version = CHROME_VERSIONS[digest[0]! % CHROME_VERSIONS.length]!
-  const major = version.split('.')[0]!
-  const hardwareConcurrency = CONCURRENCY_BUCKETS[digest[1]! % CONCURRENCY_BUCKETS.length]!
-  const deviceMemory = MEMORY_BUCKETS[digest[2]! % MEMORY_BUCKETS.length]!
-  const screen = SCREEN_PROFILES[digest[3]! % SCREEN_PROFILES.length]!
+  const resolvedHostEnv: HostEnvironment = {
+    platform: hostEnv?.platform ?? process.platform,
+    arch: hostEnv?.arch ?? process.arch,
+    chromeVersion: hostEnv?.chromeVersion ?? process.versions.chrome
+  }
+  const template = buildHostFingerprintTemplate(digest, resolvedHostEnv)
   const noiseSeed = digest.readUInt32BE(4)
   const geoMode: FingerprintGeoMode = overrides?.geoMode ?? 'auto_proxy'
   const regionPreset = overrides?.regionCode
@@ -141,44 +137,18 @@ export function createDeterministicFingerprint(
     inferRegionCodeFromTimezone(timezone) ??
     DEFAULT_GEO_COUNTRY
 
-  const userAgent =
-    overrides?.userAgent ??
-    `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version} Safari/537.36`
-
-  const notABrandFullVersion = ['24', '0', '0', '0'].join('.')
-  const userAgentMetadata = overrides?.userAgentMetadata ?? {
-    brands: [
-      { brand: 'Chromium', version: major },
-      { brand: 'Google Chrome', version: major },
-      { brand: 'Not:A-Brand', version: '24' }
-    ],
-    fullVersionList: [
-      { brand: 'Chromium', version },
-      { brand: 'Google Chrome', version },
-      { brand: 'Not:A-Brand', version: notABrandFullVersion }
-    ],
-    fullVersion: version,
-    platform: 'Windows',
-    platformVersion: '15.0.0',
-    architecture: 'x86',
-    model: '',
-    mobile: false,
-    bitness: '64',
-    wow64: false
-  }
-
   return {
     profileSeed,
-    userAgent,
-    userAgentMetadata,
+    userAgent: overrides?.userAgent ?? template.userAgent,
+    userAgentMetadata: overrides?.userAgentMetadata ?? template.userAgentMetadata,
     geoMode,
     regionCode,
     timezone,
     locale,
     acceptLanguage,
-    hardwareConcurrency: overrides?.hardwareConcurrency ?? hardwareConcurrency,
-    deviceMemory: overrides?.deviceMemory ?? deviceMemory,
-    screen: overrides?.screen ?? screen,
+    hardwareConcurrency: overrides?.hardwareConcurrency ?? template.hardwareConcurrency,
+    deviceMemory: overrides?.deviceMemory ?? template.deviceMemory,
+    screen: overrides?.screen ?? template.screen,
     noiseSeed: overrides?.noiseSeed ?? noiseSeed,
     createdAt: overrides?.createdAt ?? Date.now()
   }
@@ -660,8 +630,18 @@ export class AppStore {
         boundSlot?.lastCountry ??
         (proxySlotChanged ? undefined : prev.lastVerifiedCountry)
 
+      const baseFingerprint = patch.regenerateFingerprint
+        ? createDeterministicFingerprint(undefined, {
+            geoMode: prev.fingerprint.geoMode,
+            regionCode: prev.fingerprint.regionCode,
+            timezone: prev.fingerprint.timezone,
+            locale: prev.fingerprint.locale,
+            acceptLanguage: prev.fingerprint.acceptLanguage
+          })
+        : prev.fingerprint
+
       let nextFingerprint = applyFingerprintGeoPatch(
-        prev.fingerprint,
+        baseFingerprint,
         patch.fingerprint,
         candidateCountry
       )
