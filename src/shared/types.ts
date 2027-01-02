@@ -148,6 +148,8 @@ export interface UpdateAccountInput {
   strictProxyOnly?: boolean
   /** Update fingerprint geo strategy (auto-follow proxy vs locked region) or timezone/locale. */
   fingerprint?: FingerprintGeoPatch
+  /** Regenerate hardware/OS/UA/noise fingerprint aligned to the current host OS while keeping geo settings. */
+  regenerateFingerprint?: boolean
   /** Update or clear (`null`) the locally cached Muse avatar metadata. */
   avatar?: AccountAvatar | null
   health?: AccountHealth

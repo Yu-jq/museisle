@@ -8,11 +8,16 @@
  */
 
 import { shell } from 'electron'
+import {
+  buildUserAgentForHost,
+  normalizeHostOs,
+  resolveEmbeddedChromeVersion
+} from '@shared/fingerprintTemplates'
 import type { FingerprintProfile, UserAgentBrand } from '@shared/types'
 import { applyFingerprintViaCdp, type DebuggerHost } from './fingerprintProfile'
 
-const DEFAULT_CHROME_VERSION = '135.0.7049.85'
-const DEFAULT_CHROME_MAJOR = '135'
+const DEFAULT_CHROME_VERSION = resolveEmbeddedChromeVersion(process.versions.chrome)
+const DEFAULT_CHROME_MAJOR = DEFAULT_CHROME_VERSION.split('.')[0]!
 
 const GOOGLE_AUTH_EXACT_HOSTS = new Set([
   'accounts.google.com',
@@ -77,7 +82,7 @@ export function normalizeChromeUserAgent(userAgent: string): string {
     .replace(/\s{2,}/g, ' ')
     .trim()
   if (cleaned) return cleaned
-  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${DEFAULT_CHROME_VERSION} Safari/537.36`
+  return buildUserAgentForHost(normalizeHostOs(process.platform), DEFAULT_CHROME_VERSION)
 }
 
 export function formatBrandListHeader(brands: readonly UserAgentBrand[]): string {

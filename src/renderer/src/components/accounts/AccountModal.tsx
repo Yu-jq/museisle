@@ -11,6 +11,10 @@ import {
   X
 } from 'lucide-react'
 import {
+  doesFingerprintMatchHostPlatform,
+  normalizeHostOs
+} from '@shared/fingerprintTemplates'
+import {
   DEFAULT_GEO_COUNTRY,
   FALLBACK_GEO_PROFILE,
   GEO_REGION_PRESETS,
@@ -20,6 +24,7 @@ import {
 import { clampMaxAccountsPerProxy, getSlotAssignedAccountIds } from '@shared/proxyPool'
 import type { AccountVisibility, FingerprintGeoMode, ProxySlot } from '@shared/types'
 import { cn } from '@/lib/cn'
+import { getMuseIsleApi } from '@/lib/ipcClient'
 import { useAppStore } from '@/store/useAppStore'
 
 const ROLE_NOTE_EXAMPLES = [
@@ -115,6 +120,7 @@ export function AccountModal() {
   const [pinned, setPinned] = useState(false)
   const [geoMode, setGeoMode] = useState<FingerprintGeoMode>('auto_proxy')
   const [regionCode, setRegionCode] = useState<string>(DEFAULT_GEO_COUNTRY)
+  const [regeneratingFp, setRegeneratingFp] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -217,6 +223,35 @@ export function AccountModal() {
               locale: FALLBACK_GEO_PROFILE.locale,
               badge: '默认亚太 SG · 验真后自动对齐'
             }
+
+  const hostPlatform = getMuseIsleApi()?.platform
+  const hostOsLabel = hostPlatform ? normalizeHostOs(hostPlatform) : null
+  const fingerprintPlatformMismatch = Boolean(
+    editingAccount &&
+      hostPlatform &&
+      !doesFingerprintMatchHostPlatform(editingAccount.fingerprint, hostPlatform)
+  )
+
+  const handleRegenerateFingerprint = async () => {
+    if (!editingAccount || regeneratingFp) return
+    setRegeneratingFp(true)
+    setError(null)
+    try {
+      const updated = await updateAccount(editingAccount.id, {
+        regenerateFingerprint: true
+      })
+      if (updated) {
+        pushToast({
+          tone: 'success',
+          title: `已按本机系统重新生成指纹 (${updated.fingerprint.userAgentMetadata.platform} · ${updated.fingerprint.userAgentMetadata.architecture})`
+        })
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setRegeneratingFp(false)
+    }
+  }
 
   const willReloadGeo = Boolean(
     editingAccount &&
@@ -601,6 +636,16 @@ export function AccountModal() {
                 {editingAccount ? (
                   <>
                     <div className="truncate">
+                      平台: {editingAccount.fingerprint.userAgentMetadata.platform}{' '}
+                      {editingAccount.fingerprint.userAgentMetadata.platformVersion} (
+                      {editingAccount.fingerprint.userAgentMetadata.architecture})
+                    </div>
+                    <div className="truncate">
+                      屏幕: {editingAccount.fingerprint.screen.width}×
+                      {editingAccount.fingerprint.screen.height} @
+                      {editingAccount.fingerprint.screen.devicePixelRatio}x
+                    </div>
+                    <div className="truncate">
                       Seed: {editingAccount.fingerprint.profileSeed.slice(0, 12)}
                     </div>
                     <div className="truncate">
@@ -613,10 +658,42 @@ export function AccountModal() {
                   </>
                 ) : (
                   <div className="col-span-2 font-sans text-[11px] leading-4 text-ink-muted">
-                    创建时自动冻结 Profile Seed、硬件规格与 Client Hints，时区与语言按上方地区策略生效。
+                    创建时按当前宿主机系统{hostOsLabel ? `（${hostOsLabel}）` : ''}与内置 Chromium 内核版本自动冻结指纹，时区与语言按上方地区策略生效。
                   </div>
                 )}
               </div>
+
+              {editingAccount && (
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line/70 pt-2.5">
+                  {fingerprintPlatformMismatch ? (
+                    <span className="inline-flex items-center gap-1.5 text-[11px] text-status-error-ink">
+                      <AlertTriangle className="size-3.5 shrink-0" />
+                      <span>
+                        当前指纹平台（{editingAccount.fingerprint.userAgentMetadata.platform}）与本机（
+                        {hostOsLabel}）不一致，建议重新生成以避免风控
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-ink-muted">
+                      可按本机系统与内置内核版本重新生成指纹（保留地区策略）
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={regeneratingFp || submitting}
+                    onClick={() => void handleRegenerateFingerprint()}
+                    className={cn(
+                      'press inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors disabled:opacity-60',
+                      fingerprintPlatformMismatch
+                        ? 'border-status-error/40 bg-status-error/10 text-status-error-ink hover:bg-status-error/15'
+                        : 'border-line-strong bg-surface text-ink-secondary hover:bg-hover hover:text-ink'
+                    )}
+                  >
+                    <RefreshCw className={cn('size-3', regeneratingFp && 'animate-spin')} />
+                    <span>{regeneratingFp ? '重新生成中…' : '重新生成本机指纹'}</span>
+                  </button>
+                </div>
+              )}
 
               {willReloadGeo && (
                 <div className="mt-2 text-[11px] text-accent-600">

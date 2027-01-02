@@ -116,14 +116,24 @@ async function resolveSlotProxyUrl(
   return normalized
 }
 
-function didFingerprintGeoChange(
+function didFingerprintChange(
   prev: MuseAccount['fingerprint'],
   next: MuseAccount['fingerprint']
 ): boolean {
   return (
+    prev.profileSeed !== next.profileSeed ||
+    prev.userAgent !== next.userAgent ||
     prev.timezone !== next.timezone ||
     prev.locale !== next.locale ||
-    prev.acceptLanguage !== next.acceptLanguage
+    prev.acceptLanguage !== next.acceptLanguage ||
+    prev.hardwareConcurrency !== next.hardwareConcurrency ||
+    prev.deviceMemory !== next.deviceMemory ||
+    prev.userAgentMetadata.platform !== next.userAgentMetadata.platform ||
+    prev.userAgentMetadata.platformVersion !== next.userAgentMetadata.platformVersion ||
+    prev.userAgentMetadata.architecture !== next.userAgentMetadata.architecture ||
+    prev.screen.width !== next.screen.width ||
+    prev.screen.height !== next.screen.height ||
+    prev.screen.devicePixelRatio !== next.screen.devicePixelRatio
   )
 }
 
@@ -178,7 +188,7 @@ async function probeAndPersistSlot(
         })
         .catch(() => undefined)
       if (updatedAccount) {
-        if (didFingerprintGeoChange(prevAccount.fingerprint, updatedAccount.fingerprint)) {
+        if (didFingerprintChange(prevAccount.fingerprint, updatedAccount.fingerprint)) {
           await runtime.destroyAccountView(updatedAccount.id).catch(() => undefined)
         }
         emitAccountUpdated(updatedAccount)
@@ -290,7 +300,7 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
         prev &&
         (prev.proxySlotId !== updated.proxySlotId ||
           prev.strictProxyOnly !== updated.strictProxyOnly ||
-          didFingerprintGeoChange(prev.fingerprint, updated.fingerprint))
+          didFingerprintChange(prev.fingerprint, updated.fingerprint))
       ) {
         await runtime.destroyAccountView(accountId)
         runtime.clearBlockedState(accountId)
@@ -499,7 +509,7 @@ export function registerIpcHandlers(deps: IpcHandlerDependencies): () => void {
       if (
         prev &&
         (prev.proxySlotId !== account.proxySlotId ||
-          didFingerprintGeoChange(prev.fingerprint, account.fingerprint))
+          didFingerprintChange(prev.fingerprint, account.fingerprint))
       ) {
         await runtime.destroyAccountView(account.id).catch(() => undefined)
         runtime.clearBlockedState(account.id)
